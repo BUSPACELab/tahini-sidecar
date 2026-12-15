@@ -32,6 +32,11 @@ static void* e_malloc_cpy(const void* src, size_t size) {
         return NULL;
     }
     void* dest = (void*)mmap_result;
+    // The host chooses this address. One inside the enclave would make the
+    // enclave read its own memory back as if it were file data.
+    if (!sgx_is_outside_enclave(dest, size)) {
+        return NULL;
+    }
     if (src) {
         // One transition for the whole buffer. Copying byte by byte here costs an
         // enclave exit per byte, which is what made launching a multi-megabyte
@@ -131,6 +136,14 @@ sgx_status_t ecall_hash_binary(const char* binary_path, int* binary_fd) {
             ocall_syscall(&fd_long, TAHINI_SYSCALL_CLOSE, file_fd, 0, 0, 0, 0, 0);
             sgx_sha256_close(sha_handle);
             return ocall_ret;
+        }
+        // The host chooses this count. One above the chunk size would overflow
+        // `buffer` below.
+        if (read_result < 0 || read_result > TAHINI_CHUNK_SIZE) {
+            ocall_syscall(&fd_long, TAHINI_SYSCALL_CLOSE, memfd_fd, 0, 0, 0, 0, 0);
+            ocall_syscall(&fd_long, TAHINI_SYSCALL_CLOSE, file_fd, 0, 0, 0, 0, 0);
+            sgx_sha256_close(sha_handle);
+            return SGX_ERROR_UNEXPECTED;
         }
 
         if (read_result > 0) {
@@ -329,7 +342,9 @@ static void bin_to_hex(const uint8_t* bin, size_t len, char* hex) {
 // argc is the argument count (including program name)
 // argv is the argument array (argv[1] is the service binary path, argv[2..] are service args)
 sgx_status_t ecall_launch_service(int argc, size_t argv_buffer_size, const char* argv_buffer) {
-    if (argc < 2 || !argv_buffer) {
+    // The scans below stop at a NUL, so the buffer must end in one.
+    if (argc < 2 || !argv_buffer || argv_buffer_size == 0 ||
+        argv_buffer[argv_buffer_size - 1] != '\0') {
         return SGX_ERROR_INVALID_PARAMETER;
     }
     
